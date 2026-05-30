@@ -5,7 +5,9 @@ Opens a GUI in your web browser — no extra packages needed.
 Run with:  python3 lcd_lyric_generator.py
 Then open:  http://localhost:7373
 
-LCD size (cols × rows) is configurable in the web UI.
+Overflow screen timing: each screen's display time is proportional
+to its character count relative to the total chars in that lyric line.
+
 Serial commands: START / PAUSE / RESUME / STOP
 Wiring: RS=2, E=3, D4=4, D5=5, D6=6, D7=7
 All lyric strings use PROGMEM so RAM stays within Uno/Nano limits.
@@ -36,7 +38,7 @@ def parse_lrc(lrc_text: str) -> list:
 
 def wrap_to_lcd(line: str, cols: int, rows: int) -> list:
     """
-    Wraps a lyric line into screens of `rows` rows × `cols` chars.
+    Returns list of screens; each screen = list of `rows` strings.
     Words are never split. Overflow becomes additional screens.
     """
     words = line.split()
@@ -46,7 +48,6 @@ def wrap_to_lcd(line: str, cols: int, rows: int) -> list:
     screens, current_rows, current_row = [], [], ""
 
     for word in words:
-        # Hard-split words longer than cols (rare edge case)
         while len(word) > cols:
             if len(current_rows) == rows:
                 screens.append(current_rows); current_rows = []
@@ -70,7 +71,6 @@ def wrap_to_lcd(line: str, cols: int, rows: int) -> list:
     if current_rows:
         screens.append(current_rows)
 
-    # Pad every screen to exactly `rows` rows
     result = []
     for s in screens:
         while len(s) < rows: s.append("")
@@ -78,31 +78,53 @@ def wrap_to_lcd(line: str, cols: int, rows: int) -> list:
     return result
 
 
+def screen_char_count(screen: list) -> int:
+    """Total non-space characters across all rows of a screen."""
+    return sum(len(row.replace(" ", "")) for row in screen)
+
+
 # ─── ARDUINO GENERATOR ───────────────────────────────────────────────────────
 
-SUB_SCREEN_DELAY = 1200
+MIN_SCREEN_MS = 300   # never show a screen for less than this
 
 def esc(s: str) -> str:
     return s.replace('\\', '\\\\').replace('"', '\\"')
 
 def generate_arduino(youtube_url: str, entries: list, cols: int, rows: int) -> str:
-    events = []
+    """
+    Builds a flat event list with proportional timing.
+
+    For each lyric line:
+      - total_window  = time until the next lyric cue
+      - total_chars   = sum of chars across all screens of this line
+      - each screen's display time = (its_chars / total_chars) * total_window
+        capped to a minimum of MIN_SCREEN_MS
+    """
+    events = []  # list of (timestamp_ms, screen_rows_list)
+
     for i, (ms, lyric) in enumerate(entries):
         screens = wrap_to_lcd(lyric, cols, rows)
         next_ms = entries[i + 1][0] if i + 1 < len(entries) else ms + 5000
-        n = len(screens)
-        for j, screen in enumerate(screens):
-            if j == 0:
-                t = ms
-            else:
-                available = next_ms - ms
-                step = min(SUB_SCREEN_DELAY, max(300, available // n))
-                t = ms + j * step
-            events.append((t, screen))   # screen is a list of `rows` strings
+        total_window = next_ms - ms
+
+        if len(screens) == 1:
+            # No overflow — simple case
+            events.append((ms, screens[0]))
+        else:
+            # Proportional timing based on character count
+            char_counts = [max(1, screen_char_count(s)) for s in screens]
+            total_chars = sum(char_counts)
+
+            t = ms
+            for j, (screen, chars) in enumerate(zip(screens, char_counts)):
+                events.append((t, screen))
+                proportion = chars / total_chars
+                duration = max(MIN_SCREEN_MS, int(total_window * proportion))
+                t += duration
 
     count = len(events)
 
-    # Generate one PROGMEM string per row per cue
+    # PROGMEM string declarations
     progmem_lines = []
     for i, (t, screen) in enumerate(events):
         for r, row_text in enumerate(screen):
@@ -117,19 +139,15 @@ def generate_arduino(youtube_url: str, entries: list, cols: int, rows: int) -> s
         ptrs = ', '.join(f'c{i}_r{r}' for i in range(count))
         row_arrays += f'const char* const row{r}[{count}] PROGMEM = {{ {ptrs} }};\n'
 
-    # Pointer-array lookup table: rows_table[r] → row array
-    rows_table_entries = ', '.join(f'row{r}' for r in range(rows))
-    rows_table = f'const char* const* const rows_table[{rows}] PROGMEM = {{ {rows_table_entries} }};'
-
     ts_list = ', '.join(str(e[0]) for e in events)
 
-    # showCue reads each row from flash and prints it
+    # showCue body — reads each row from flash
     show_cue_body = ""
     for r in range(rows):
-        show_cue_body += f"""\
-  strcpy_P(buf, (PGM_P)pgm_read_ptr(&row{r}[i]));
-  lcd.setCursor(0, {r}); lcd.print(buf);
-"""
+        show_cue_body += (
+            f'  strcpy_P(buf, (PGM_P)pgm_read_ptr(&row{r}[i]));\n'
+            f'  lcd.setCursor(0, {r}); lcd.print(buf);\n'
+        )
 
     return f"""\
 /*
@@ -144,6 +162,9 @@ def generate_arduino(youtube_url: str, entries: list, cols: int, rows: int) -> s
  *   PAUSE  — freeze lyrics on screen
  *   RESUME — continue from where you paused
  *   STOP   — stop and clear display
+ *
+ * Overflow screen timing is proportional to character count:
+ *   display_time = (screen_chars / total_line_chars) * time_until_next_cue
  *
  * All strings stored in PROGMEM (flash) to keep RAM usage low.
  */
@@ -166,7 +187,6 @@ const int NUM_CUES = {count};
 const unsigned long timestamps[{count}] PROGMEM = {{ {ts_list} }};
 
 {row_arrays}
-{rows_table}
 
 // ── Runtime state ─────────────────────────────────────────────────
 enum State {{ IDLE, PLAYING, PAUSED }};
@@ -174,7 +194,7 @@ State         state    = IDLE;
 unsigned long startMs  = 0;
 unsigned long pausedAt = 0;
 int           nextIdx  = 0;
-char          buf[LCD_COLS + 1];   // scratch buffer for one row
+char          buf[LCD_COLS + 1];
 
 // ── Helpers ───────────────────────────────────────────────────────
 unsigned long getTS(int i) {{
@@ -274,11 +294,9 @@ HTML = r"""<!DOCTYPE html>
   }
   .file-btn:hover { background: #3a3a55; }
   .lcd-config {
-    background: #1a1a2e; border: 2px solid #7c6fff44; border-radius: 8px;
-    padding: 16px 18px;
+    background: #1a1a2e; border: 2px solid #7c6fff44; border-radius: 8px; padding: 16px 18px;
   }
-  .lcd-config h3 { font-size: .82rem; color: #7c6fff; text-transform: uppercase;
-    letter-spacing: .05em; margin-bottom: 12px; }
+  .lcd-config h3 { font-size: .82rem; color: #7c6fff; text-transform: uppercase; letter-spacing: .05em; margin-bottom: 12px; }
   .lcd-config input[type=number] { width: 100px; }
   .lcd-hint { font-size: .78rem; color: #555; margin-top: 6px; }
   .actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
@@ -295,16 +313,18 @@ HTML = r"""<!DOCTYPE html>
   .err { color: #e74c3c; }
   .lcd-wrap { background: #1e1e30; border: 1px solid #333; border-radius: 8px; padding: 16px; }
   .lcd-label { font-size: .78rem; color: #777; margin-bottom: 10px; text-transform: uppercase; letter-spacing: .05em; }
-  .lcd-group { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; margin-bottom: 14px; }
+  .lcd-group { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; margin-bottom: 18px; }
   .lcd-group-label { font-size: .7rem; color: #555; width: 100%; }
+  .lcd-screen-wrap { display: flex; flex-direction: column; align-items: center; gap: 4px; }
   .lcd-screen {
     display: inline-block; background: #4a7c2f; border: 3px solid #2a4a1a;
     border-radius: 4px; padding: 10px 14px; font-family: 'Courier New', monospace;
     font-size: 1.05rem; color: #c8ff80; line-height: 1.7; letter-spacing: .12em;
     box-shadow: 0 0 12px #3a6a2088;
   }
+  .lcd-timing { font-size: .7rem; color: #7c6fff; }
   .lcd-arrow { color: #555; font-size: 1.2rem; align-self: center; }
-  .lcd-overflow-note { font-size: .72rem; color: #7c6fff; margin-top: 4px; }
+  .lcd-overflow-note { font-size: .72rem; color: #7c6fff; margin-top: 4px; width: 100%; }
   .sketch-wrap { background: #111; border: 1px solid #333; border-radius: 8px; overflow: hidden; }
   .sketch-header { background: #1a1a1a; padding: 8px 14px; font-size: .8rem; color: #888; border-bottom: 1px solid #222; }
   #sketch-out { width: 100%; padding: 14px; background: transparent; border: none;
@@ -324,7 +344,6 @@ HTML = r"""<!DOCTYPE html>
 <header><span>🎵</span><h1>LCD Lyric Generator</h1></header>
 <main>
 
-  <!-- LCD SIZE CONFIG -->
   <div class="lcd-config">
     <h3>⚙ LCD Display Size</h3>
     <div class="half">
@@ -378,7 +397,7 @@ HTML = r"""<!DOCTYPE html>
   </div>
 
   <div class="lcd-wrap" id="lcd-wrap" style="display:none">
-    <div class="lcd-label">LCD Preview — first 6 lyric lines</div>
+    <div class="lcd-label">LCD Preview — first 6 lyric lines (timing shown per screen)</div>
     <div id="lcd-preview"></div>
   </div>
 
@@ -388,7 +407,7 @@ HTML = r"""<!DOCTYPE html>
   </div>
 
 </main>
-<p class="info">Wiring: RS=2 E=3 D4=4 D5=5 D6=6 D7=7 &nbsp;•&nbsp; PROGMEM strings &nbsp;•&nbsp; No extra packages</p>
+<p class="info">Wiring: RS=2 E=3 D4=4 D5=5 D6=6 D7=7 &nbsp;•&nbsp; PROGMEM strings &nbsp;•&nbsp; Proportional overflow timing</p>
 
 <script>
 let sketchText = "";
@@ -410,7 +429,6 @@ document.getElementById('btn-preview').addEventListener('click', async () => {
   const stat = document.getElementById('status');
 
   if (!lrc) { stat.textContent = '✗ Paste or load an LRC file first.'; stat.className='err'; return; }
-
   stat.textContent = 'Generating…'; stat.className = '';
 
   const resp = await fetch('/generate', {
@@ -429,17 +447,16 @@ document.getElementById('btn-preview').addEventListener('click', async () => {
   stat.textContent = `✓ ${data.lyric_count} lyrics → ${data.cue_count} LCD cues  (${cols}×${rows} LCD)`;
   stat.className = 'ok';
 
-  // ── LCD preview ──
   const preview = document.getElementById('lcd-preview');
   preview.innerHTML = '';
 
-  data.preview.forEach(({lyric, screens}) => {
+  data.preview.forEach(({lyric, screens, durations, total_window}) => {
     const group = document.createElement('div');
     group.className = 'lcd-group';
 
     const lbl = document.createElement('div');
     lbl.className = 'lcd-group-label';
-    lbl.textContent = `"${lyric}"`;
+    lbl.textContent = `"${lyric}"  —  ${total_window}ms window`;
     group.appendChild(lbl);
 
     screens.forEach((screen, i) => {
@@ -448,18 +465,28 @@ document.getElementById('btn-preview').addEventListener('click', async () => {
         arrow.className = 'lcd-arrow'; arrow.textContent = '→';
         group.appendChild(arrow);
       }
+      const wrap = document.createElement('div');
+      wrap.className = 'lcd-screen-wrap';
+
       const el = document.createElement('div');
       el.className = 'lcd-screen';
       el.innerHTML = screen.map(row =>
         `<span style="display:block">${pad(row, cols)}</span>`
       ).join('');
-      group.appendChild(el);
+      wrap.appendChild(el);
+
+      const timing = document.createElement('div');
+      timing.className = 'lcd-timing';
+      timing.textContent = `${durations[i]}ms`;
+      wrap.appendChild(timing);
+
+      group.appendChild(wrap);
     });
 
     if (screens.length > 1) {
       const note = document.createElement('div');
       note.className = 'lcd-overflow-note';
-      note.textContent = `↑ ${screens.length} screens — overflow shown sequentially`;
+      note.textContent = `↑ ${screens.length} screens — time split proportionally by character count`;
       group.appendChild(note);
     }
 
@@ -498,12 +525,12 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(HTML.encode())
 
     def do_POST(self):
-        length  = int(self.headers.get('Content-Length', 0))
-        body    = json.loads(self.rfile.read(length))
-        url     = body.get('url', '')
-        lrc     = body.get('lrc', '')
-        cols    = max(1, int(body.get('cols', 16)))
-        rows    = max(1, int(body.get('rows', 2)))
+        length = int(self.headers.get('Content-Length', 0))
+        body   = json.loads(self.rfile.read(length))
+        url    = body.get('url', '')
+        lrc    = body.get('lrc', '')
+        cols   = max(1, int(body.get('cols', 16)))
+        rows   = max(1, int(body.get('rows', 2)))
 
         entries = parse_lrc(lrc)
         if not entries:
@@ -512,10 +539,29 @@ class Handler(BaseHTTPRequestHandler):
 
         sketch = generate_arduino(url, entries, cols, rows)
 
+        # Build preview with timing breakdown
         preview = []
-        for ms, lyric in entries[:6]:
+        for idx, (ms, lyric) in enumerate(entries[:6]):
             screens = wrap_to_lcd(lyric, cols, rows)
-            preview.append({'lyric': lyric, 'screens': screens})
+            next_ms = entries[idx + 1][0] if idx + 1 < len(entries) else ms + 5000
+            total_window = next_ms - ms
+
+            if len(screens) == 1:
+                durations = [total_window]
+            else:
+                char_counts = [max(1, screen_char_count(s)) for s in screens]
+                total_chars = sum(char_counts)
+                durations = [
+                    max(MIN_SCREEN_MS, int(total_window * (c / total_chars)))
+                    for c in char_counts
+                ]
+
+            preview.append({
+                'lyric':        lyric,
+                'screens':      screens,
+                'durations':    durations,
+                'total_window': total_window,
+            })
 
         total_cues = sum(len(wrap_to_lcd(lyric, cols, rows)) for _, lyric in entries)
 
